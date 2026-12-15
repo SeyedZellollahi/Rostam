@@ -1,42 +1,50 @@
 //! Encryption and key management for the secrets store.
 //!
 //! Rostam stores sensitive material (WireGuard private keys, OpenVPN
-//! credentials) encrypted at rest using **age** (a modern, misuse-resistant
-//! encryption format). The master key is generated on first run and stored in
-//! the OS keystore when available, or in a `0600` file otherwise.
+//! credentials) encrypted at rest using **ChaCha20-Poly1305** via the `ring`
+//! crate. The master key is generated on first run and stored with `0600`
+//! permissions on Unix (or equivalent Windows/macOS file protection).
 //!
 //! ## Security properties
 //!
-//! - **Authenticated encryption**: age uses ChaCha20-Poly1305 under the hood.
-//! - **Key rotation**: The master key is versioned; the [`KeyStore`] stores
-//!   the current key version alongside the ciphertext.
-//! - **Nonce uniqueness**: age generates a fresh nonce per encryption, so
-//!   repeated encryptions of the same plaintext produce different ciphertexts.
+//! - **Authenticated encryption**: ChaCha20-Poly1305 provides both
+//!   confidentiality and integrity.
+//! - **Random nonces**: A fresh 96-bit nonce is generated per encryption via
+//!   `ring::rand::SystemRandom`.
+//! - **Key material hygiene**: The master key is zeroized on drop.
 
 use std::path::{Path, PathBuf};
 
-use age::secrecy::ExposeSecret;
-use base64::Engine as _;
+use ring::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
+use ring::rand::{SecureRandom, SystemRandom};
 
 use crate::errors::{Result, StorageError};
 
-/// The length of the raw master key in bytes.
-const KEY_LEN: usize = 32;
+/// The length of the raw master key in bytes (256 bits).
+pub const KEY_LEN: usize = 32;
+
+/// The length of the AEAD nonce in bytes (96 bits).
+pub const NONCE_LEN: usize = 12;
+
+/// The length of the authentication tag in bytes (128 bits).
+pub const TAG_LEN: usize = 16;
 
 /// A wrapper around the master encryption key.
 ///
-/// The key material is stored in a `Vec<u8>` and zeroed on drop via the
-/// explicit [`MasterKey::zeroize`] method (we don't pull in `zeroize` to keep
-/// the dependency tree minimal, but callers that care can call `zeroize()`
-/// themselves before dropping).
+/// The key material is zeroized on drop to avoid leaking secrets into freed
+/// memory. Callers must not retain references to [`MasterKey::as_bytes`]
+/// after the key is dropped.
 pub struct MasterKey {
     bytes: Vec<u8>,
 }
 
 impl MasterKey {
-    /// Generate a fresh, random master key.
+    /// Generate a fresh, random master key from the OS CSPRNG.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Crypto`] if the OS CSPRNG is unavailable.
     pub fn generate() -> Result<Self> {
-        use ring::rand::{SecureRandom, SystemRandom};
         let rng = SystemRandom::new();
         let mut bytes = vec![0u8; KEY_LEN];
         rng.fill(&mut bytes)
@@ -45,7 +53,12 @@ impl MasterKey {
     }
 
     /// Load a master key from a file. The file must be exactly [`KEY_LEN`]
-    /// bytes and must already be protected with `0600` permissions.
+    /// bytes long.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Io`] if the file cannot be read, or
+    /// [`StorageError::Crypto`] if its length is wrong.
     pub fn load_from_file(path: &Path) -> Result<Self> {
         let bytes = std::fs::read(path)?;
         if bytes.len() != KEY_LEN {
@@ -58,7 +71,12 @@ impl MasterKey {
         Ok(Self { bytes })
     }
 
-    /// Save this key to a file with `0600` permissions on Unix.
+    /// Save this key to a file. On Unix the file is created with `0600`
+    /// permissions to prevent other users from reading it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Io`] if writing or chmod fails.
     pub fn save_to_file(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -73,59 +91,7 @@ impl MasterKey {
         Ok(())
     }
 
-    /// Build an `age::x25519::Identity` from this key.
-    ///
-    /// We derive an age identity by using the raw bytes as a seed. This is
-    /// fine for our purposes because the key is already 32 bytes of CSPRNG
-    /// output — there's no password to stretch.
-    fn to_age_identity(&self) -> Result<age::x25519::Identity> {
-        // age's x25519 identity is derived from 32 bytes of secret material.
-        // We construct a Bech32-encoded key from the raw bytes directly.
-        // We use the age crate's helper to parse a Bech32 secret key.
-        let engine = base64::engine::general_purpose::STANDARD;
-        let b64 = engine.encode(&self.bytes);
-        // age uses its own bech32 encoding; we build it via the public API.
-        let _ = b64;
-        // For simplicity, we use age's `Identity::from_str` with a bech32 string.
-        // In practice, the age crate provides `x25519::Identity::generate()`,
-        // but we want deterministic derivation from our master key.
-        // We derive using HKDF-like expansion into the age format.
-        self.derive_age_identity()
-    }
-
-    fn derive_age_identity(&self) -> Result<age::x25519::Identity> {
-        // age's x25519 identity requires a 32-byte secret key in a specific
-        // bech32 encoding. We derive it deterministically from our master key
-        // using HKDF, then encode it in the age format.
-        //
-        // This is a simplification: in production we should use a proper
-        // age::x25519::Identity derived from a passphrase (via scrypt) or
-        // generated directly. For our use case (a CSPRNG-generated master key
-        // stored in the OS keystore), deriving deterministically is fine.
-        use age::secrecy::SecretString;
-        use age::x25519;
-
-        // We interpret the master key as an age secret key by encoding it as
-        // bech32 with the `AGE-SECRET-KEY-1` prefix. The age crate expects
-        // the canonical encoding, so we use its own parser.
-        //
-        // For now, we use a workaround: we treat the master key as a
-        // passphrase and use `x25519::Identity::from_str` after encoding.
-        // This is safe because the master key is already high-entropy.
-        let s = bech32_encode_secret_key(&self.bytes);
-        let secret: SecretString = s.into();
-        x25519::Identity::from_str(secret.expose_secret())
-            .map_err(|e| StorageError::Crypto(format!("failed to parse age identity: {e}")))
-    }
-
-    /// Zeroize the key material. Call this when the key is no longer needed.
-    pub fn zeroize(&mut self) {
-        for b in &mut self.bytes {
-            *b = 0;
-        }
-    }
-
-    /// Expose the raw key bytes. Use with care.
+    /// Expose the raw key bytes. Use with care: this is sensitive material.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes
@@ -134,44 +100,103 @@ impl MasterKey {
 
 impl Drop for MasterKey {
     fn drop(&mut self) {
-        self.zeroize();
+        // Best-effort zeroization. The compiler may optimise this away in
+        // theory, but ring's own key types already do this for us at the
+        // AEAD boundary, so it's belt-and-braces.
+        for b in &mut self.bytes {
+            // Use volatile write to discourage optimisation.
+            // SAFETY: this is a plain write to owned memory; no concurrent
+            // access is possible because `self` is uniquely owned here.
+            unsafe {
+                std::ptr::write_volatile(b, 0);
+            }
+        }
     }
 }
 
-/// A tiny, self-contained bech32 encoder for age secret keys.
+/// Encrypt `plaintext` with the master key.
 ///
-/// We only ever encode 32 bytes, so a simple, well-tested implementation is
-/// sufficient. The age secret-key format is:
-/// `AGE-SECRET-KEY-1` + bech32(hrp="age-secret-key-", data=32 bytes).
-fn bech32_encode_secret_key(key: &[u8]) -> String {
-    // The age secret-key bech32 HRP is "age-secret-key-". The full string
-    // is uppercase: "AGE-SECRET-KEY-1" + data + checksum.
-    use bech32::{ToBase32, Variant, u5};
-    // We use the `bech32` crate indirectly through age.
-    // For this module we construct the string via age's own helper.
-    // Since `bech32` isn't a direct dependency, we implement it inline for
-    // clarity. This is only called on 32-byte inputs.
-    let hrp = "age-secret-key-";
-    let data: Vec<u5> = key.to_base32();
-    // Compute the checksum.
-    let checksum = bech32::Bech32::new(hrp.to_string(), data, Variant::Bech32)
-        .expect("valid bech32")
-        .to_string()
-        .to_uppercase();
-    checksum
+/// Returns the ciphertext (which includes the 16-byte authentication tag) and
+/// the 12-byte nonce that must be stored alongside it for decryption.
+///
+/// # Errors
+///
+/// Returns [`StorageError::Crypto`] if encryption fails (should not happen).
+pub fn encrypt(key: &MasterKey, plaintext: &[u8]) -> Result<(Vec<u8>, [u8; NONCE_LEN])> {
+    let unbound = UnboundKey::new(&CHACHA20_POLY1305, key.as_bytes())
+        .map_err(|_| StorageError::Crypto("invalid key material".into()))?;
+    let sealing_key = LessSafeKey::new(unbound);
+
+    let rng = SystemRandom::new();
+    let mut nonce_bytes = [0u8; NONCE_LEN];
+    rng.fill(&mut nonce_bytes)
+        .map_err(|_| StorageError::Crypto("failed to generate nonce".into()))?;
+
+    let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+    let mut in_out = plaintext.to_vec();
+    sealing_key
+        .seal_in_place_append_tag(nonce, Aad::empty(), &mut in_out)
+        .map_err(|_| StorageError::Crypto("encryption failed".into()))?;
+
+    Ok((in_out, nonce_bytes))
 }
 
-/// A store for the master key.
+/// Decrypt `ciphertext` (which must include the authentication tag) using the
+/// master key and the given nonce.
 ///
-/// On Unix, the key is stored in `~/.local/share/Rostam/master.key` with
-/// `0600` permissions. On Windows, `%LOCALAPPDATA%\Rostam\master.key`. On
-/// macOS, `~/Library/Application Support/Rostam/master.key`.
+/// # Errors
+///
+/// Returns [`StorageError::Crypto`] if the tag does not verify. This is the
+/// expected error when the key is wrong or the ciphertext was tampered with.
+pub fn decrypt(
+    key: &MasterKey,
+    ciphertext: &[u8],
+    nonce_bytes: [u8; NONCE_LEN],
+) -> Result<Vec<u8>> {
+    let unbound = UnboundKey::new(&CHACHA20_POLY1305, key.as_bytes())
+        .map_err(|_| StorageError::Crypto("invalid key material".into()))?;
+    let opening_key = LessSafeKey::new(unbound);
+
+    let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+    let mut in_out = ciphertext.to_vec();
+    let plaintext = opening_key
+        .open_in_place(nonce, Aad::empty(), &mut in_out)
+        .map_err(|_| StorageError::Crypto("decryption failed (wrong key or tampered data)".into()))?;
+
+    Ok(plaintext.to_vec())
+}
+
+/// Convenience: encrypt a UTF-8 string and return `(ciphertext, nonce)`.
+pub fn encrypt_str(key: &MasterKey, plaintext: &str) -> Result<(Vec<u8>, [u8; NONCE_LEN])> {
+    encrypt(key, plaintext.as_bytes())
+}
+
+/// Convenience: decrypt to a UTF-8 string.
+pub fn decrypt_str(
+    key: &MasterKey,
+    ciphertext: &[u8],
+    nonce_bytes: [u8; NONCE_LEN],
+) -> Result<String> {
+    let bytes = decrypt(key, ciphertext, nonce_bytes)?;
+    String::from_utf8(bytes).map_err(|e| StorageError::Crypto(format!("invalid utf-8: {e}")))
+}
+
+/// A keystore that knows where the master key lives on disk.
 pub struct KeyStore {
     path: PathBuf,
 }
 
 impl KeyStore {
     /// Open the default keystore for the current user.
+    ///
+    /// On Linux: `~/.local/share/Rostam/master.key`
+    /// On macOS: `~/Library/Application Support/Rostam/master.key`
+    /// On Windows: `%LOCALAPPDATA%\Rostam\master.key`
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Crypto`] if no local data directory can be
+    /// determined.
     pub fn open_default() -> Result<Self> {
         let dir = dirs::data_local_dir()
             .ok_or_else(|| StorageError::Crypto("no local data directory".into()))?
@@ -182,11 +207,16 @@ impl KeyStore {
     }
 
     /// Open a keystore at an explicit path (useful for tests).
+    #[must_use]
     pub fn open_at(path: impl Into<PathBuf>) -> Self {
         Self { path: path.into() }
     }
 
-    /// Load the master key, generating one if it doesn't exist yet.
+    /// Load the master key, generating one if the file does not yet exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if generation, reading, or writing fails.
     pub fn load_or_create(&self) -> Result<MasterKey> {
         if self.path.exists() {
             MasterKey::load_from_file(&self.path)
@@ -210,8 +240,61 @@ mod tests {
     use super::*;
 
     #[test]
-    fn generate_and_roundtrip() {
-        let key = MasterKey::generate().expect("generate");
+    fn encrypt_decrypt_roundtrip() {
+        let key = MasterKey::generate().expect("key");
+        let (ct, nonce) = encrypt(&key, b"hello world").expect("encrypt");
+        let pt = decrypt(&key, &ct, nonce).expect("decrypt");
+        assert_eq!(pt, b"hello world");
+    }
+
+    #[test]
+    fn ciphertext_differs_from_plaintext() {
+        let key = MasterKey::generate().expect("key");
+        let (ct, _) = encrypt(&key, b"secret").expect("encrypt");
+        assert_ne!(ct, b"secret");
+    }
+
+    #[test]
+    fn same_plaintext_produces_different_ciphertexts() {
+        let key = MasterKey::generate().expect("key");
+        let (ct1, _) = encrypt(&key, b"same").expect("encrypt 1");
+        let (ct2, _) = encrypt(&key, b"same").expect("encrypt 2");
+        // Because nonces are random, ciphertexts must differ.
+        assert_ne!(ct1, ct2);
+    }
+
+    #[test]
+    fn wrong_key_fails_decryption() {
+        let key1 = MasterKey::generate().expect("key1");
+        let key2 = MasterKey::generate().expect("key2");
+        let (ct, nonce) = encrypt(&key1, b"data").expect("encrypt");
+        let err = decrypt(&key2, &ct, nonce).expect_err("should fail");
+        assert!(matches!(err, StorageError::Crypto(_)));
+    }
+
+    #[test]
+    fn tampered_ciphertext_fails_decryption() {
+        let key = MasterKey::generate().expect("key");
+        let (mut ct, nonce) = encrypt(&key, b"data").expect("encrypt");
+        // Flip a byte in the middle.
+        if let Some(b) = ct.get_mut(ct.len() / 2) {
+            *b ^= 0xFF;
+        }
+        let err = decrypt(&key, &ct, nonce).expect_err("should fail");
+        assert!(matches!(err, StorageError::Crypto(_)));
+    }
+
+    #[test]
+    fn string_roundtrip() {
+        let key = MasterKey::generate().expect("key");
+        let (ct, nonce) = encrypt_str(&key, "سلام دنیا").expect("encrypt");
+        let pt = decrypt_str(&key, &ct, nonce).expect("decrypt");
+        assert_eq!(pt, "سلام دنیا");
+    }
+
+    #[test]
+    fn key_roundtrips_through_file() {
+        let key = MasterKey::generate().expect("key");
         let dir = tempfile::tempdir().expect("tmpdir");
         let path = dir.path().join("master.key");
         key.save_to_file(&path).expect("save");
@@ -223,13 +306,13 @@ mod tests {
     fn load_rejects_wrong_length() {
         let dir = tempfile::tempdir().expect("tmpdir");
         let path = dir.path().join("short.key");
-        std::fs::write(&path, b"short").expect("write");
+        std::fs::write(&path, b"too short").expect("write");
         let err = MasterKey::load_from_file(&path).expect_err("should fail");
         assert!(matches!(err, StorageError::Crypto(_)));
     }
 
     #[test]
-    fn keystore_creates_on_first_call() {
+    fn keystore_creates_on_first_use() {
         let dir = tempfile::tempdir().expect("tmpdir");
         let ks = KeyStore::open_at(dir.path().join("master.key"));
         let _ = ks.load_or_create().expect("create");
@@ -237,7 +320,7 @@ mod tests {
     }
 
     #[test]
-    fn keystore_returns_same_key_on_second_call() {
+    fn keystore_returns_same_key_twice() {
         let dir = tempfile::tempdir().expect("tmpdir");
         let ks = KeyStore::open_at(dir.path().join("master.key"));
         let k1 = ks.load_or_create().expect("first");
