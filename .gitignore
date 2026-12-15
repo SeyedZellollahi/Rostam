@@ -1,0 +1,47 @@
+# ---- Rust ----
+/target/
+**/*.rs.bk
+*.pdb
+
+# ---- Cargo lock for libraries (workspace binary keeps it) ----
+# We keep Cargo.lock since Rostam ships binaries
+
+# ---- IDE / OS ----
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# ---- Build artifacts ----
+/dist/
+/build/
+*.app
+*.dmg
+*.msi
+*.deb
+*.rpm
+*.AppImage
+*.apk
+*.aab
+
+# ---- Android ----
+apps/android/.gradle/
+apps/android/local.properties
+apps/android/**/build/
+apps/android/captures/
+apps/android/.cxx/
+
+# ---- Node (desktop frontend) ----
+node_modules/
+apps/desktop/src-tauri/gen/
+
+# ---- Environment ----
+.env
+.env.local
+
+# ---- Test artifacts ----
+*.log
+/coverage/
+lcov.info
